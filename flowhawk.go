@@ -52,6 +52,11 @@ type Options struct {
 	CodeSkip []string
 	// NoSQLComments turns off the SQL comment tags TagSQL adds (also FLOWHAWK_SQL_COMMENTS=off).
 	NoSQLComments bool
+	// NoConsoleLogs stops sending what the standard log package writes (also FLOWHAWK_CONSOLE_LOGS=off).
+	NoConsoleLogs bool
+	// NoCrashReports stops sending a panic nothing recovered, in any goroutine, as a FATAL log (also
+	// FLOWHAWK_CRASH_REPORTS=off). See crash.go.
+	NoCrashReports bool
 }
 
 // StepBuckets are fine buckets so the platform's p95 from business.step.duration is close to the true one
@@ -130,36 +135,25 @@ func Init(o Options) (func(context.Context) error, error) {
 	if o.Service == "" {
 		o.Service = env("", "OTEL_SERVICE_NAME", "unknown_service")
 	}
+	if os.Getenv(crashChildEnv) != "" {
+		runCrashMonitor(o) // this process is the crash monitor of the app that started it: it never returns
+	}
 	if o.CodeSkip != nil {
 		SetCodeSkip(o.CodeSkip)
 	} else {
 		SetCodeSkip(strings.Split(os.Getenv("FLOWHAWK_CODE_SKIP"), ","))
 	}
 	SetSQLComments(!o.NoSQLComments && os.Getenv("FLOWHAWK_SQL_COMMENTS") != "off", o.Service)
-	version := env(o.Version, "FLOWHAWK_SERVICE_VERSION", "0.0.0")
-	environment := env(o.Environment, "FLOWHAWK_ENVIRONMENT", "development")
-	endpoint := strings.TrimRight(env(o.Endpoint, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"), "/")
-	apiKey := env(o.APIKey, "FLOWHAWK_API_KEY", "")
-	headers := map[string]string{}
-	if apiKey != "" {
-		headers["Authorization"] = "Bearer " + apiKey
-	}
-	if why := plainHTTPKeyWarning(endpoint, apiKey, os.Getenv("FLOWHAWK_ALLOW_INSECURE_CONTROL_URL") == "true"); why != "" {
+	if why := plainHTTPKeyWarning(endpoint(o), apiKey(o), os.Getenv("FLOWHAWK_ALLOW_INSECURE_CONTROL_URL") == "true"); why != "" {
 		fmt.Fprintf(os.Stderr, "[flowhawk-sdk] %s\n", why)
 	}
-
-	// host.name as the other SDKs set it; OTEL_RESOURCE_ATTRIBUTES still wins.
-	res, err := resource.New(context.Background(),
-		resource.WithHost(),
-		resource.WithTelemetrySDK(),
-		resource.WithAttributes(
-			attribute.String("service.name", o.Service),
-			attribute.String("service.version", version),
-			attribute.String("deployment.environment", environment),
-		),
-		resource.WithFromEnv(),
-	)
-	if err != nil && res == nil {
+	version, endpoint, apiKey, headers := version(o), endpoint(o), apiKey(o), headers(o)
+	res, err := newResource(o)
+	if err != nil {
+		return nil, err
+	}
+	logExp, err := newLogExporter(o)
+	if err != nil {
 		return nil, err
 	}
 
@@ -170,10 +164,6 @@ func Init(o Options) (func(context.Context) error, error) {
 	}
 	metricExp, err := otlpmetrichttp.New(ctx, otlpmetrichttp.WithEndpointURL(endpoint+"/v1/metrics"), otlpmetrichttp.WithHeaders(headers),
 		otlpmetrichttp.WithTemporalitySelector(deltaTemporality))
-	if err != nil {
-		return nil, err
-	}
-	logExp, err := otlploghttp.New(ctx, otlploghttp.WithEndpointURL(endpoint+"/v1/logs"), otlploghttp.WithHeaders(headers))
 	if err != nil {
 		return nil, err
 	}
@@ -205,12 +195,59 @@ func Init(o Options) (func(context.Context) error, error) {
 	}
 	control := newControlClient(env(o.ControlURL, "FLOWHAWK_CONTROL_URL", "http://localhost:4000"), o.Service, version, apiKey)
 	control.start()
+	if !o.NoConsoleLogs && os.Getenv("FLOWHAWK_CONSOLE_LOGS") != "off" {
+		startConsoleLogs()
+	}
+	if crashReportsOn(o) {
+		if report := takePendingCrash(o); report != "" {
+			go sendCrash(o, report, true)
+		}
+		startCrashReports(o)
+	}
 
 	mu.Lock()
 	instruments = ins
 	parts.tp, parts.mp, parts.lp, parts.control, parts.runtime = tp, mp, lp, control, reg
 	mu.Unlock()
 	return Shutdown, nil
+}
+
+func version(o Options) string { return env(o.Version, "FLOWHAWK_SERVICE_VERSION", "0.0.0") }
+
+func endpoint(o Options) string {
+	return strings.TrimRight(env(o.Endpoint, "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"), "/")
+}
+
+func apiKey(o Options) string { return env(o.APIKey, "FLOWHAWK_API_KEY", "") }
+
+func headers(o Options) map[string]string {
+	h := map[string]string{}
+	if k := apiKey(o); k != "" {
+		h["Authorization"] = "Bearer " + k
+	}
+	return h
+}
+
+// newResource: host.name as the other SDKs set it; OTEL_RESOURCE_ATTRIBUTES still wins.
+func newResource(o Options) (*resource.Resource, error) {
+	res, err := resource.New(context.Background(),
+		resource.WithHost(),
+		resource.WithTelemetrySDK(),
+		resource.WithAttributes(
+			attribute.String("service.name", o.Service),
+			attribute.String("service.version", version(o)),
+			attribute.String("deployment.environment", env(o.Environment, "FLOWHAWK_ENVIRONMENT", "development")),
+		),
+		resource.WithFromEnv(),
+	)
+	if err != nil && res == nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func newLogExporter(o Options) (*otlploghttp.Exporter, error) {
+	return otlploghttp.New(context.Background(), otlploghttp.WithEndpointURL(endpoint(o)+"/v1/logs"), otlploghttp.WithHeaders(headers(o)))
 }
 
 // Shutdown flushes and stops telemetry. Safe to call more than once.
@@ -224,29 +261,25 @@ func Shutdown(ctx context.Context) error {
 		return nil
 	}
 	p.control.stop()
+	stopConsoleLogs()
 	_ = p.runtime.Unregister()
 	return errors.Join(p.tp.Shutdown(ctx), p.mp.Shutdown(ctx), p.lp.Shutdown(ctx))
 }
 
 // WithStep runs a background job (queue consumer, cron) as a business step entry: a new root span with
-// business.* set. An error returned by fn marks the span as an error and is returned.
+// business.* set. An error returned by fn marks the span as an error and is returned; a panic is recorded on the
+// span and carries on.
 func WithStep(ctx context.Context, flow, step string, fn func(ctx context.Context) error) error {
 	ctx, span := otel.Tracer("flowhawk-sdk").Start(ctx, step, trace.WithNewRoot(),
 		trace.WithAttributes(attribute.String(AttrFlow, flow), attribute.String(AttrStep, step), attribute.String(AttrEntry, "true")))
 	defer span.End()
+	defer recordPanic(span)
 	err := fn(ctx)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
 	return err
-}
-
-// Middleware traces incoming HTTP requests (otelhttp), so they can be matched to business steps.
-func Middleware(h http.Handler) http.Handler {
-	return otelhttp.NewHandler(h, "http.server", otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-		return r.Method
-	}))
 }
 
 // Transport traces outgoing HTTP requests and carries the flow to the next service; nil wraps

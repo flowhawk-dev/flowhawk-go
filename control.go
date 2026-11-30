@@ -23,7 +23,7 @@ import (
 // everything and tags nothing. Same protocol as the Node and Python SDKs.
 
 // SDKID identifies this SDK to the control plane.
-const SDKID = "flowhawk-go/0.1.1"
+const SDKID = "flowhawk-go/0.2.0"
 
 type configStatus struct {
 	Hash   string `json:"last_remote_config_hash"`

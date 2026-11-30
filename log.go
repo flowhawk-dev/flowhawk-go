@@ -59,6 +59,13 @@ func (h policyHandler) Handle(ctx context.Context, r slog.Record) error {
 	if fs != nil {
 		out.AddAttrs(slog.String(AttrFlow, fs.Flow), slog.String(AttrStep, fs.Step))
 	}
+	// A warn or error that carries an error value (log.ErrorContext(ctx, "charge failed", "err", err)) reaches
+	// Issues: exception.type, exception.message and the stack of the call that logged it.
+	if r.Level >= slog.LevelWarn {
+		if err := firstError(r); err != nil {
+			out.AddAttrs(exceptionAttrs(err, callerStack())...)
+		}
+	}
 	return h.next.Handle(ctx, out)
 }
 
