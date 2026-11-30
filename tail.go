@@ -66,11 +66,23 @@ func Decide(id trace.TraceID, spans []sdktrace.ReadOnlySpan, root sdktrace.ReadO
 	return drop
 }
 
-// isAISpan: model calls (gen_ai spans) are small and carry the AI cost, so each one is kept, at weight 1,
-// whatever the trace's decision.
+// isAISpan: spans of an AI run, model calls and an agent's tool calls and agent spans, are small and carry the AI
+// cost and the steps of an agent run, so each one is kept, at weight 1, whatever the trace's decision. Same rule in
+// every SDK and the collector.
 func isAISpan(s sdktrace.ReadOnlySpan) bool {
 	a := s.Attributes()
-	return attrString(a, "gen_ai.system", "gen_ai.provider.name") != ""
+	if attrString(a, "gen_ai.system", "gen_ai.provider.name", "gen_ai.tool.name", "ai.toolCall.name") != "" {
+		return true
+	}
+	switch attrString(a, "gen_ai.operation.name") {
+	case "execute_tool", "invoke_agent", "create_agent", "invoke_workflow":
+		return true
+	}
+	switch attrString(a, "traceloop.span.kind") {
+	case "tool", "agent", "workflow":
+		return true
+	}
+	return false
 }
 
 func spanDecision(s sdktrace.ReadOnlySpan, d Decision) Decision {
@@ -90,6 +102,39 @@ type finalSpan struct {
 }
 
 func (s finalSpan) Attributes() []attribute.KeyValue { return s.attrs }
+
+// Events: one exception per panic. The SDK's span.End records a panic that passes through it (type and message, no
+// stack), and Middleware and WithStep record the same panic with its stack first; the copy without a stack is left
+// out, so Issues counts the panic once.
+func (s finalSpan) Events() []sdktrace.Event {
+	evs := s.ReadOnlySpan.Events()
+	withStack := map[string]bool{}
+	for _, e := range evs {
+		if e.Name == "exception" && eventAttr(e, "exception.stacktrace") != "" {
+			withStack[eventAttr(e, "exception.message")] = true
+		}
+	}
+	if len(withStack) == 0 {
+		return evs
+	}
+	out := make([]sdktrace.Event, 0, len(evs))
+	for _, e := range evs {
+		if e.Name == "exception" && eventAttr(e, "exception.stacktrace") == "" && withStack[eventAttr(e, "exception.message")] {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func eventAttr(e sdktrace.Event, key string) string {
+	for _, a := range e.Attributes {
+		if string(a.Key) == key {
+			return a.Value.Emit()
+		}
+	}
+	return ""
+}
 
 // Status: a run its step's rules failed (failWhen) is exported as an error, so traces agree with the step metrics.
 func (s finalSpan) Status() sdktrace.Status {
@@ -120,7 +165,11 @@ func finalize(s sdktrace.ReadOnlySpan, p *Policy, d Decision) sdktrace.ReadOnlyS
 		}
 		out = append(out, a)
 	}
-	out = append(out, attribute.String("SampleRate", strconv.Itoa(d.SampleRate)), attribute.String("flowhawk.keep_reason", reason))
+	out = append(out, attribute.String("SampleRate", strconv.Itoa(d.SampleRate)))
+	// With no config yet nothing was decided: no keep reason, so a collector with the config applies its rules.
+	if p != nil {
+		out = append(out, attribute.String("flowhawk.keep_reason", reason))
+	}
 	return finalSpan{s, out}
 }
 

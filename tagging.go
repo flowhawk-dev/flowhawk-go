@@ -257,7 +257,9 @@ func newFlowTagger(service string, instruments func() *stepInstruments) *FlowTag
 func (t *FlowTagger) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
 	id := s.SpanContext().SpanID()
 	attrs := s.Attributes()
-	if s.SpanKind() == trace.SpanKindClient && (hasAttr(attrs, "db.system") || hasAttr(attrs, "db.system.name")) && !hasAttr(attrs, "code.file.path") {
+	// otelsql (OpenDB) sets its attributes after the start, so its spans are known by their scope.
+	dbSpan := hasAttr(attrs, "db.system") || hasAttr(attrs, "db.system.name") || s.InstrumentationScope().Name == otelsqlScope
+	if s.SpanKind() == trace.SpanKindClient && dbSpan && !hasAttr(attrs, "code.file.path") {
 		frames := appFrames(2, 3)
 		if at, ok := pickFrame(frames); ok {
 			lines := make([]string, len(frames))
@@ -289,6 +291,7 @@ func (t *FlowTagger) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
 		flows.Lock()
 		flows.open[id] = fs
 		flows.Unlock()
+		rememberRequest(s, true)
 		return
 	}
 	var fs spanFlow
@@ -309,6 +312,7 @@ func (t *FlowTagger) OnStart(parent context.Context, s sdktrace.ReadWriteSpan) {
 			}
 		}
 	}
+	rememberRequest(s, entry)
 	if !ok {
 		return
 	}
@@ -352,6 +356,7 @@ func spanFailed(s sdktrace.ReadOnlySpan) bool {
 }
 
 func (t *FlowTagger) OnEnd(s sdktrace.ReadOnlySpan) {
+	forgetRequest(s)
 	id := s.SpanContext().SpanID()
 	flows.Lock()
 	fs, ok := flows.open[id]
@@ -407,6 +412,9 @@ func (t *FlowTagger) Shutdown(context.Context) error {
 	flows.ended = map[trace.SpanID]spanFlow{}
 	flows.order, flows.next = nil, 0
 	flows.Unlock()
+	requests.Lock()
+	requests.spans = map[trace.TraceID]sdktrace.ReadWriteSpan{}
+	requests.Unlock()
 	return nil
 }
 

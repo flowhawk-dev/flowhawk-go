@@ -160,6 +160,24 @@ func TestSampleRateIsJSRoundOfInverse(t *testing.T) {
 	}
 }
 
+func TestAgentToolAndAgentSpansKeptLikeModelCalls(t *testing.T) {
+	p := mustConfig(t, "").PolicyFor("checkout")
+	dropped := Decide(tid(high), []sdktrace.ReadOnlySpan{fake(high, fakeOpts{})}, nil, p, 0.25)
+	for _, attrs := range [][]attribute.KeyValue{
+		{attribute.String("gen_ai.operation.name", "execute_tool"), attribute.String("gen_ai.tool.name", "lookup_order")},
+		{attribute.String("gen_ai.operation.name", "invoke_agent")},
+		{attribute.String("traceloop.span.kind", "tool")},
+		{attribute.String("ai.toolCall.name", "search")},
+	} {
+		if d := spanDecision(fake(high, fakeOpts{attrs: attrs}), dropped); d != (Decision{true, "ai", 1}) {
+			t.Errorf("%v: %+v", attrs, d)
+		}
+	}
+	if spanDecision(fake(high, fakeOpts{attrs: []attribute.KeyValue{attribute.String("traceloop.span.kind", "task")}}), dropped).Keep {
+		t.Error("task span kept")
+	}
+}
+
 func TestModelCallsKeptAtWeight1(t *testing.T) {
 	p := mustConfig(t, "").PolicyFor("checkout")
 	ai := fake(high, fakeOpts{attrs: []attribute.KeyValue{attribute.String("gen_ai.system", "anthropic")}})
@@ -216,6 +234,11 @@ func TestFinalizeDropsRedactsAndTags(t *testing.T) {
 	}
 	if _, ok := a["secret"]; ok {
 		t.Error("secret kept")
+	}
+	// no config yet: nothing was decided, so no keep reason and a collector applies its rules
+	early := attrMap(finalize(fake(low, fakeOpts{}), nil, Decision{true, "sampled", 1}).Attributes())
+	if _, has := early["flowhawk.keep_reason"]; has || early["SampleRate"] != "1" {
+		t.Fatalf("without a config the span must carry no keep reason: %v", early)
 	}
 }
 
