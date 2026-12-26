@@ -8,9 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -321,6 +324,55 @@ func TestTailSamplerBuffersUntilLocalRoot(t *testing.T) {
 	ts.OnEnd(fake(high, fakeOpts{parent: true})) // late span follows the decision
 	if len(next.out) != 3 {
 		t.Error("late span")
+	}
+	_ = ts.Shutdown(context.Background())
+}
+
+func TestTailSamplerKeepsALongRunWholeAndALateFailure(t *testing.T) {
+	cfg := mustConfig(t, "")
+	next := &collect{}
+	ts := newTailSampler(next, func() *RemoteConfig { return cfg }, false)
+	clock := time.Unix(1_000_000, 0)
+	ts.now = func() time.Time { return clock }
+	// A 20-minute run: a child span every 10 s, the root's error at the end. Nothing is decided before the root.
+	for i := 0; i < 120; i++ {
+		ts.OnEnd(fake(high, fakeOpts{parent: true}))
+		clock = clock.Add(10 * time.Second)
+		ts.sweep()
+	}
+	if len(next.out) != 0 || ts.buffered() != 1 {
+		t.Fatalf("decided early: %d out, %d buffered", len(next.out), ts.buffered())
+	}
+	ts.OnEnd(fake(high, fakeOpts{err: true}))
+	if len(next.out) != 121 {
+		t.Fatalf("got %d spans", len(next.out))
+	}
+	// Idle past maxAge: decided with what it has (dropped by the rate); later spans follow until one fails.
+	next.out = nil
+	idle := "0af7651916cd43ddfffffffffffffff0"
+	ts.OnEnd(fake(idle, fakeOpts{parent: true}))
+	clock = clock.Add(31 * time.Second)
+	ts.sweep()
+	if ts.buffered() != 0 {
+		t.Fatal("idle trace not decided")
+	}
+	ts.OnEnd(fake(idle, fakeOpts{parent: true}))
+	if len(next.out) != 0 {
+		t.Fatal("late span kept against a drop")
+	}
+	ts.OnEnd(fake(idle, fakeOpts{parent: true, err: true}))
+	if len(next.out) != 1 || attrMap(next.out[0].Attributes())["flowhawk.keep_reason"] != "error" {
+		t.Fatal("late failure not kept")
+	}
+	// A run busy for longer than maxRun is decided anyway.
+	busy := "0af7651916cd43ddfffffffffffffffe"
+	for i := 0; i < 400; i++ {
+		ts.OnEnd(fake(busy, fakeOpts{parent: true}))
+		clock = clock.Add(10 * time.Second)
+		ts.sweep()
+	}
+	if ts.buffered() != 0 {
+		t.Fatal("busy run never decided")
 	}
 	_ = ts.Shutdown(context.Background())
 }
@@ -1173,5 +1225,75 @@ func TestPlainHTTPKeyWarning(t *testing.T) {
 	}
 	if why := plainHTTPKeyWarning("http://otel-collector:4318", key, false); !strings.HasPrefix(why, "sending the ingest key to http://otel-collector:4318 over plain http") {
 		t.Fatal(why)
+	}
+}
+
+func TestANewProcessStartsWithTheLastConfigKeptInAFileOnlyItCanWrite(t *testing.T) {
+	raw := `{"map": ` + mapJSON + `, "policies": {"checkout": ` + checkoutPolicy + `}, "defaultPolicy": ` + backgroundPolicy + `}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"instance_uid": "x", "poll_interval_s": 60, "remote_config": {"config_hash": "h-live", "config": ` + raw + `}}`))
+	}))
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Cleanup(func() { setApplied("", nil) })
+	// The first process polls and saves what it applied.
+	setApplied("", nil)
+	first := newControlClient(srv.URL, "nightly-import", "", "")
+	first.cache = path
+	if _, err := first.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("cache file: %v %v", fi, err)
+	}
+	// The next one (a CronJob's next run) has it before its first poll answers.
+	setApplied("", nil)
+	next := newControlClient(srv.URL, "nightly-import", "", "")
+	next.cache = path
+	next.start()
+	next.stop()
+	if h, cfg := CurrentConfig(); h != "h-live" || cfg == nil {
+		t.Fatalf("not started with the saved config: %q", h)
+	}
+	// Another service, or another key, given the same path (FLOWHAWK_CONFIG_CACHE in a base image) doesn't take it.
+	for _, o := range [][2]string{{"billing", ""}, {"nightly-import", "flowhawk_ingest_other"}} {
+		setApplied("", nil)
+		other := newControlClient(srv.URL, o[0], "", o[1])
+		other.cache = path
+		other.start()
+		other.stop()
+		if h, _ := CurrentConfig(); h != "" {
+			t.Fatalf("%v took another service's saved config", o)
+		}
+	}
+	// A file others can write, a week-old one or a broken one is not used.
+	_ = os.Chmod(path, 0o666)
+	if _, c := readCachedConfig(path, time.Now(), ""); c != nil {
+		t.Error("read a file others can write")
+	}
+	_ = os.Chmod(path, 0o600)
+	if _, c := readCachedConfig(path, time.Now(), ""); c == nil {
+		t.Error("valid file not read")
+	}
+	if _, c := readCachedConfig(path, time.Now().Add(configCacheMaxAge+time.Minute), ""); c != nil {
+		t.Error("read a week-old file")
+	}
+	_ = os.WriteFile(path, []byte("{not json"), 0o600)
+	if _, c := readCachedConfig(path, time.Now(), ""); c != nil {
+		t.Error("read a broken file")
+	}
+	writeCachedConfig(path, "h2", json.RawMessage(`{"defaultPolicy": {"nope": 1}}`), time.Now(), "")
+	if _, c := readCachedConfig(path, time.Now(), ""); c != nil {
+		t.Error("read a config that doesn't parse")
+	}
+	// Off, a path, or one file per control URL, service and key, without the key in its name.
+	if configCachePath("u", "shop", "k", "off") != "" || configCachePath("u", "shop", "k", "/x/y.json") != "/x/y.json" {
+		t.Error("env")
+	}
+	auto := configCachePath("u", "shop", "flowhawk_ingest_secret", "")
+	if strings.Contains(auto, "secret") || auto == configCachePath("u", "orders", "flowhawk_ingest_secret", "") {
+		t.Errorf("path %q", auto)
 	}
 }

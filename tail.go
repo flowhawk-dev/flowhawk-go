@@ -16,7 +16,9 @@ import (
 
 // Per-process tail decision. Spans are buffered per trace until the trace's local root (no parent,
 // or a remote parent) ends; then the whole trace is kept or dropped by the flow's collection policy
-// and forwarded to the export processor. Same rules as the Node and Python SDKs.
+// and forwarded to the export processor. A long run (a nightly job, a game match) stays buffered while
+// its spans keep coming, up to maxRun and the span and trace caps; whatever ends after its decision
+// follows it, except that a failing span turns a drop into a keep. Same rules as the Node and Python SDKs.
 
 // TraceHash is the deterministic position of a trace id in [0, 1): every service decides the same for a trace.
 func TraceHash(id trace.TraceID) float64 {
@@ -180,6 +182,7 @@ func isLocalRoot(s sdktrace.ReadOnlySpan) bool {
 
 type pending struct {
 	firstAt time.Time
+	lastAt  time.Time
 	spans   []sdktrace.ReadOnlySpan
 }
 
@@ -200,7 +203,9 @@ type TailSampler struct {
 	next      sdktrace.SpanProcessor
 	maxTraces int
 	maxSpans  int
-	maxAge    time.Duration
+	maxAge    time.Duration // no new span for this long (and no root yet): decide with what it has
+	maxRun    time.Duration // open for this long: decide anyway, however busy the run is
+	now       func() time.Time
 	config    func() *RemoteConfig
 	mu        sync.Mutex
 	pending   map[trace.TraceID]*pending
@@ -219,7 +224,7 @@ func newTailSampler(next sdktrace.SpanProcessor, config func() *RemoteConfig, sw
 		config = current
 	}
 	t := &TailSampler{
-		next: next, maxTraces: 5000, maxSpans: 500, maxAge: 30 * time.Second, config: config,
+		next: next, maxTraces: 5000, maxSpans: 500, maxAge: 30 * time.Second, maxRun: time.Hour, now: time.Now, config: config,
 		pending: map[trace.TraceID]*pending{}, decided: map[trace.TraceID]decided{}, stop: make(chan struct{}),
 	}
 	if sweep {
@@ -234,7 +239,16 @@ func (t *TailSampler) OnEnd(s sdktrace.ReadOnlySpan) {
 	var out []settled
 	t.mu.Lock()
 	tid := s.SpanContext().TraceID()
+	now := t.now()
 	if late, ok := t.decided[tid]; ok {
+		// The rest of a long run follows its decision for as long as its spans keep coming; a failing span turns a
+		// drop into a keep, so a run that fails late is still seen.
+		if !late.d.Keep && spanFailed(s) {
+			cfg := t.config()
+			late.d = Decide(tid, []sdktrace.ReadOnlySpan{s}, nil, cfg.PolicyFor(late.flow), cfg.RateFor(late.flow, now))
+		}
+		late.at = now
+		t.decided[tid] = late
 		out = append(out, settled{[]sdktrace.ReadOnlySpan{s}, late.d, late.flow})
 	} else {
 		p, ok := t.pending[tid]
@@ -242,11 +256,12 @@ func (t *TailSampler) OnEnd(s sdktrace.ReadOnlySpan) {
 			if len(t.pending) >= t.maxTraces && len(t.order) > 0 {
 				out = append(out, t.settle(t.order[0], nil))
 			}
-			p = &pending{firstAt: time.Now()}
+			p = &pending{firstAt: now}
 			t.pending[tid] = p
 			t.order = append(t.order, tid)
 		}
 		p.spans = append(p.spans, s)
+		p.lastAt = now
 		root := isLocalRoot(s)
 		if root || len(p.spans) >= t.maxSpans {
 			var r sdktrace.ReadOnlySpan
@@ -281,14 +296,14 @@ func (t *TailSampler) settle(tid trace.TraceID, root sdktrace.ReadOnlySpan) sett
 			}
 		}
 	}
-	d := Decide(tid, p.spans, root, cfg.PolicyFor(flow), cfg.RateFor(flow, time.Now()))
+	d := Decide(tid, p.spans, root, cfg.PolicyFor(flow), cfg.RateFor(flow, t.now()))
 	if len(t.decided) >= t.maxTraces*4 {
 		for k := range t.decided { // drop an arbitrary old decision
 			delete(t.decided, k)
 			break
 		}
 	}
-	t.decided[tid] = decided{d, flow, time.Now()}
+	t.decided[tid] = decided{d, flow, t.now()}
 	return settled{p.spans, d, flow}
 }
 
@@ -306,11 +321,11 @@ func (t *TailSampler) emit(x settled) {
 }
 
 func (t *TailSampler) sweep() {
-	now := time.Now()
+	now := t.now()
 	var out []settled
 	t.mu.Lock()
 	for _, tid := range slices.Clone(t.order) {
-		if now.Sub(t.pending[tid].firstAt) > t.maxAge {
+		if p := t.pending[tid]; now.Sub(p.lastAt) > t.maxAge || now.Sub(p.firstAt) > t.maxRun {
 			out = append(out, t.settle(tid, nil))
 		}
 	}

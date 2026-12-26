@@ -23,7 +23,7 @@ import (
 // everything and tags nothing. Same protocol as the Node and Python SDKs.
 
 // SDKID identifies this SDK to the control plane.
-const SDKID = "flowhawk-go/0.2.1"
+const SDKID = "flowhawk-go/0.2.2"
 
 type configStatus struct {
 	Hash   string `json:"last_remote_config_hash"`
@@ -50,6 +50,7 @@ type controlClient struct {
 	status   *configStatus
 	failures int
 	lastWarn time.Time
+	cache    string // file the last config is kept in; "" for none
 	cancel   context.CancelFunc
 	done     chan struct{}
 	once     sync.Once
@@ -62,6 +63,7 @@ func newControlClient(url, service, version, apiKey string) *controlClient {
 		client: &http.Client{Timeout: 3 * time.Second},
 		uid:    uuid.NewString(),
 		done:   make(chan struct{}),
+		cache:  configCachePath(strings.TrimRight(url, "/"), service, apiKey, os.Getenv("FLOWHAWK_CONFIG_CACHE")),
 	}
 }
 
@@ -101,6 +103,12 @@ func (c *controlClient) start() {
 	if why := insecureControlURL(c.url, c.apiKey, os.Getenv("FLOWHAWK_ALLOW_INSECURE_CONTROL_URL") == "true"); why != "" {
 		c.warn(why + "; remote config is off")
 		return
+	}
+	// Start with the last config this service saw, until the first poll answers.
+	if h, _ := CurrentConfig(); c.cache != "" && h == "" {
+		if hash, cfg := readCachedConfig(c.cache, time.Now(), configCacheOwner(c.url, c.service, c.apiKey)); cfg != nil {
+			setApplied(hash, cfg)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancel = cancel
@@ -212,6 +220,9 @@ func (c *controlClient) poll(ctx context.Context) (time.Duration, error) {
 			} else {
 				setApplied(rc.Hash, cfg)
 				c.status = &configStatus{Hash: rc.Hash, Status: "APPLIED"}
+				if c.cache != "" {
+					writeCachedConfig(c.cache, rc.Hash, rc.Config, time.Now(), configCacheOwner(c.url, c.service, c.apiKey))
+				}
 			}
 		}
 	}
